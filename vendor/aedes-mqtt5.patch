@@ -1,0 +1,222 @@
+diff --git a/aedes.js b/aedes.js
+index c98f0d0..be83a69 100644
+--- a/aedes.js
++++ b/aedes.js
+@@ -24,6 +24,12 @@ const defaultOptions = {
+   trustProxy: false,
+   trustedProxies: [],
+   queueLimit: 42,
++  // Hard cap on concurrent inbound in-flight QoS 2 PUBLISH per client (packets
++  // stored awaiting PUBREL). Bounds the per-client incoming persistence map so
++  // half-open QoS 2 handshakes cannot grow it toward its 16-bit messageId
++  // ceiling. Well above what a pipelining publisher reaches, because MQTT
++  // 3.1.1 has no way to advertise the window to the client. 0 = unlimited.
++  maxInflightInbound: 1000,
+   maxClientsIdLength: 23,
+   keepaliveLimit: 0,
+   maxTopicLevels: 100,
+@@ -78,6 +84,11 @@ export class Aedes extends EventEmitter {
+     // internal track for last brokerCounter
+     this.counter = 0
+     this.queueLimit = opts.queueLimit
++    // clamp: a negative/NaN value must not silently disable the bound. Only an
++    // explicit 0 opts out.
++    this.maxInflightInbound = Number.isInteger(opts.maxInflightInbound) && opts.maxInflightInbound >= 0
++      ? opts.maxInflightInbound
++      : defaultOptions.maxInflightInbound
+     this.connectTimeout = opts.connectTimeout
+     this.keepaliveLimit = opts.keepaliveLimit
+     this.maxClientsIdLength = opts.maxClientsIdLength
+@@ -111,8 +122,10 @@ export class Aedes extends EventEmitter {
+     this.trustProxy = opts.trustProxy
+     this.trustedProxies = opts.trustedProxies
+
+-    this.clients = {}
+-    this.brokers = {}
++    // GHSA-52qw-whmv-87c5: keyed by Client ID / broker id from the wire, so an
++    // inherited name ('constructor', '__proto__', ...) must read back as absent
++    this.clients = Object.create(null)
++    this.brokers = Object.create(null)
+     // MQTT 5.0: pending session-expiry timers, keyed by clientId. A timer is
+     // armed when a client with a finite, non-zero Session Expiry Interval
+     // disconnects, and cleared if it reconnects before the timer fires.
+diff --git a/lib/client.js b/lib/client.js
+index 815db92..c3d4056 100644
+--- a/lib/client.js
++++ b/lib/client.js
+@@ -31,8 +31,10 @@ class Client {
+     // MQTT 5.0 Session Expiry Interval (seconds); set from CONNECT on connect.
+     this.sessionExpiryInterval = 0
+
+-    this.subscriptions = {}
+-    this.duplicates = {}
++    // GHSA-52qw-whmv-87c5: keyed by topic filter / broker id from the wire, so an
++    // inherited name ('constructor', '__proto__', ...) must read back as absent
++    this.subscriptions = Object.create(null)
++    this.duplicates = Object.create(null)
+
+     // MQTT 5.0 inbound Topic Alias map (alias number -> topic name), scoped
+     // to this connection. Populated as the client registers aliases.
+@@ -51,6 +53,10 @@ class Client {
+     this._rejectingPacketTooLarge = false
+     this._parsingBatch = 1
+     this._nextId = Math.ceil(Math.random() * 65535)
++    // Count of inbound QoS 2 PUBLISH currently stored awaiting PUBREL. Bounds
++    // the per-client incoming persistence map against half-open QoS 2 flooding;
++    // see the receive-window guard in lib/handlers/publish.js.
++    this._inboundInflight = new Set()
+
+     // Drain timeout tracking - coalesced timer approach
+     this._drainTimer = null
+@@ -493,6 +499,15 @@ class Client {
+         that.broker.scheduleSessionExpiry(that)
+       }
+
++      // [MQTT-3.1.2-6]: a clean session ends with the connection. Without this a
++      // client that publishes QoS 2 and never returns leaves its dedup entry
++      // behind forever, and repeating it with fresh client ids grows the store
++      // without bound.
++      const persistence = that.broker.persistence
++      if (that.clean && typeof persistence?.cleanIncoming === 'function') {
++        persistence.cleanIncoming(that).then(noop, noop)
++      }
++
+       // clear up the drain event listeners
+       that.conn.emit('drain')
+       that.conn.removeAllListeners('drain')
+diff --git a/lib/handlers/connect.js b/lib/handlers/connect.js
+index 3e0c17d..b051441 100644
+--- a/lib/handlers/connect.js
++++ b/lib/handlers/connect.js
+@@ -125,6 +125,7 @@ const connectActions = [
+   restoreSubs,
+   storeWill,
+   registerClient,
++  cleanIncoming,
+   doConnack,
+   emptyQueue
+ ]
+@@ -417,6 +418,24 @@ function fetchSubs (arg, done) {
+     .then(() => done(null), done)
+ }
+
++// [MQTT-3.1.2-6]: the inbound QoS 2 dedup store is session state too, but
++// cleanSubscriptions runs before registerClient and this must run after it —
++// the takeover of a previous client with the same id happens there, and its
++// in-flight incomingStorePacket would otherwise land after the wipe.
++function cleanIncoming (arg, done) {
++  const client = this.client
++  if (!this.packet.clean) {
++    return done(null)
++  }
++  const persistence = client.broker.persistence
++  // feature-detected so a persistence predating cleanIncoming keeps working;
++  // wrapped so a synchronous throw rejects here rather than escaping runSeries,
++  // which has no try/catch, as an uncaught exception
++  Promise.resolve()
++    .then(() => typeof persistence.cleanIncoming === 'function' && persistence.cleanIncoming(client))
++    .then(() => done(null), done)
++}
++
+ function gotSubs (subs, client) {
+   client.arg.subs = subs.length > 0 ? subs : null
+   client.done()
+diff --git a/lib/handlers/publish.js b/lib/handlers/publish.js
+index 85b4eab..f8aa2d1 100644
+--- a/lib/handlers/publish.js
++++ b/lib/handlers/publish.js
+@@ -83,16 +83,39 @@ function enqueuePublish (packet, done) {
+           // Duplicate packet: just send PUBREC, don't publish again
+           write(client, new PubRec(packet), done)
+         }, () => {
+-          // New packet (not found in store): store first, then publish
+-          // This ensures if storage fails, message hasn't been delivered yet
+-          // preventing duplicate delivery on retransmission
++          // New packet (not found in store): bound the inbound QoS 2 receive
++          // window before retaining it, so a client that keeps sending fresh
++          // message identifiers while withholding PUBREL cannot grow its
++          // incoming persistence map toward the 16-bit messageId ceiling.
++          //
++          // The slot is reserved here, synchronously, and keyed by messageId.
++          // Both matter: a whole socket read chunk is dispatched concurrently
++          // (see enqueue in lib/client.js), so reserving after the await lets
++          // the entire chunk past the check; and keying by messageId means a
++          // DUP retransmission of a packet already in flight re-reserves its
++          // own slot instead of consuming a second one.
++          const inflight = client._inboundInflight
++          const limit = client.broker.maxInflightInbound
++          if (limit > 0 && !inflight.has(packet.messageId) && inflight.size >= limit) {
++            // MQTT 3.1/3.1.1 has no reason code to carry, so drop the connection
++            return done(new Error('maxInflightInbound exceeded: ' + limit + ' inbound QoS 2 messages already awaiting PUBREL'))
++          }
++          inflight.add(packet.messageId)
++
++          // store first, then publish. This ensures if storage fails, the
++          // message hasn't been delivered yet, preventing duplicate delivery on
++          // retransmission.
+           client.broker.persistence.incomingStorePacket(client, packet)
+             .then(() => {
+               client.broker.publish(packet, client, (err) => {
+                 if (err) { return done(err) }
+                 write(client, new PubRec(packet), done)
+               })
+-            }, done)
++            }, (err) => {
++              // nothing was stored, so the slot must go back
++              inflight.delete(packet.messageId)
++              done(err)
++            })
+         })
+       break
+     case 1:
+diff --git a/lib/handlers/pubrel.js b/lib/handlers/pubrel.js
+index 4798255..b2447af 100644
+--- a/lib/handlers/pubrel.js
++++ b/lib/handlers/pubrel.js
+@@ -60,8 +60,20 @@ function pubrelDelete (arg, done) {
+     return done(null, arg)
+   }
+
+-  const persistence = this.client.broker.persistence
+-  persistence.incomingDelPacket(this.client, arg.packet).finally(() => done(null, arg))
++  const client = this.client
++  const persistence = client.broker.persistence
++  persistence.incomingDelPacket(client, arg.packet).then(() => {
++    // handshake complete: release the slot (see lib/handlers/publish.js). Only
++    // on success — if the delete failed the packet is still stored, so freeing
++    // the slot would let the store grow past the limit.
++    client._inboundInflight.delete(arg.packet.messageId)
++    done(null, arg)
++  }, () => {
++    // a concurrent duplicate PUBREL can lose the race and reject here; PUBCOMP
++    // is still owed either way, and the rejection must not escape (it used to
++    // ride out of .finally() uncaught and kill the process)
++    done(null, arg)
++  })
+ }
+
+ function pubrelWrite (arg, done) {
+diff --git a/lib/handlers/subscribe.js b/lib/handlers/subscribe.js
+index 2ddf652..57a9606 100644
+--- a/lib/handlers/subscribe.js
++++ b/lib/handlers/subscribe.js
+@@ -97,16 +97,12 @@ class SubState {
+
+ // if same subscribed topic in subs array, we pick up the last one
+ function _dedupe (subs) {
+-  const dedupeSubs = {}
++  const dedupeSubs = new Map()
+   for (let i = 0; i < subs.length; i++) {
+     const sub = subs[i]
+-    dedupeSubs[sub.topic] = sub
++    dedupeSubs.set(sub.topic, sub)
+   }
+-  const ret = []
+-  for (const key in dedupeSubs) {
+-    ret.push(dedupeSubs[key])
+-  }
+-  return ret
++  return [...dedupeSubs.values()]
+ }
+
+ function handleSubscribe (client, packet, restore, finish) {
