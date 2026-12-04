@@ -1,0 +1,88 @@
+name: Homey MQTT 5 Test release
+
+on:
+  push:
+    branches: [mqtt-5]
+    paths: [.github/workflows/homey-mqtt5-test.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: homey-mqtt5-v2-test
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test MQTT on Node.js 22
+    if: github.ref == 'refs/heads/mqtt-5'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
+  version:
+    name: Update Homey App Version
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      commit: ${{ steps.release.outputs.commit }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check release base
+        run: |
+          test "$(node -p "require('./.homeycompose/app.json').version")" = 1.3.0
+      - name: Update Homey App Version
+        uses: athombv/github-action-homey-app-version@master
+        id: update_app_version
+        with:
+          version: major
+          changelog: "Adds experimental MQTT 5 support while retaining MQTT 3.1.1 compatibility. Requires Homey v12.9.0 or later."
+      - name: Commit, push, and create GitHub prerelease
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.update_app_version.outputs.version }}
+        run: |
+          set -euo pipefail
+          test "$VERSION" = 2.0.0
+          test "$(node -p "require('./.homeycompose/app.json').version")" = "$VERSION"
+          test "$(node -p "require('./app.json').version")" = "$VERSION"
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- .homeycompose/app.json app.json .homeychangelog.json
+          git commit -m "Update Homey App Version to v$VERSION"
+          git tag "v$VERSION"
+          git push --atomic origin HEAD:refs/heads/mqtt-5 "refs/tags/v$VERSION"
+          gh release create "v$VERSION" --verify-tag --prerelease --title "v$VERSION (MQTT 5 Test)" --notes "Experimental MQTT 5 support. Requires Homey v12.9.0 or later."
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Upload Homey Draft for Test
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.commit }}
+          persist-credentials: false
+      - name: Publish Homey App
+        uses: athombv/github-action-homey-app-publish@master
+        id: publish
+        with:
+          personal_access_token: ${{ secrets.HOMEY_PAT }}
+      - name: Homey Draft URL
+        env:
+          HOMEY_BUILD_URL: ${{ steps.publish.outputs.url }}
+        run: |
+          printf 'Promote this draft to Test (not Live) at %s.\n' "$HOMEY_BUILD_URL" >> "$GITHUB_STEP_SUMMARY"
