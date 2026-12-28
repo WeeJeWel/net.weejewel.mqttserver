@@ -1,11 +1,3 @@
-This app creates a MQTT Server (also called Broker), and publishes Homey Pro's devices' state to it.
+Run an MQTT broker on Homey Pro to monitor and control your devices from other apps on your local network. Create a username and password in Advanced Settings, then connect to the MQTT or MQTTS address shown there. MQTT 3.1, 3.1.1 and 5 clients can connect at the same time. MQTT 5 support is partial and excludes shared subscriptions and enhanced authentication.
 
-USAGE
-First, create a new user with a username & password in the app's Advanced Settings.
-
-Then, download any MQTT Client and connect to Homey Pro's IP address on your LAN. All topics should be visible automatically.
-
-To set the status of a device, publish a JSON-strigified value to `homey/devices/<device-id>/capabilities/<capability-id>`. For example, publish `true` to `homey/devices/abc...efg/capabilities/onoff` to turn on a device.
-
-NOTES
-The server also supports the 'homie' convention (see https://homieiot.github.io) for compatibility with 3rd party MQTT clients.
+Subscribe to # to see all device topics, including those published using the Homie convention. To control a device, publish a JSON value to homey/devices/<device-id>/capabilities/<capability-id>. For example, publish true to homey/devices/<device-id>/capabilities/onoff to switch a light on.
